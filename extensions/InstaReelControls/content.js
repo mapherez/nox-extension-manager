@@ -1,9 +1,9 @@
 (() => {
   const CONTROLS_CLASS = "nox-reel-controls";
+  const INSET = 12;
+  const BAR_HEIGHT = 46;
 
-  let activeVideo = null;
-  let activeControls = null;
-  let activeVolumeButton = null;
+  let active = null;
   let scheduled = false;
 
   function formatTime(seconds) {
@@ -17,30 +17,7 @@
     return `${minutes}:${String(secs).padStart(2, "0")}`;
   }
 
-  function isVisible(element) {
-    if (!element?.isConnected) {
-      return false;
-    }
-
-    const rect = element.getBoundingClientRect();
-    const style = getComputedStyle(element);
-
-    return (
-      rect.width > 0 &&
-      rect.height > 0 &&
-      rect.bottom > 0 &&
-      rect.top < window.innerHeight &&
-      rect.right > 0 &&
-      rect.left < window.innerWidth &&
-      style.display !== "none" &&
-      style.visibility !== "hidden" &&
-      Number(style.opacity) > 0
-    );
-  }
-
-  function getVisibleAreaRatio(element) {
-    const rect = element.getBoundingClientRect();
-
+  function getVisibleAreaRatio(rect) {
     const visibleWidth = Math.max(
       0,
       Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0),
@@ -57,80 +34,82 @@
     return totalArea > 0 ? visibleArea / totalArea : 0;
   }
 
-  function findVolumeButton(video) {
-    const player = video.closest('[aria-label="Video player"]');
-
-    const selectors = [
-      '[aria-label="Adjust volume"]',
-      '[aria-label="Mute"]',
-      '[aria-label="Unmute"]',
-    ].join(",");
-
-    if (player) {
-      const button = player.querySelector(selectors);
-
-      if (button) {
-        return button;
-      }
-    }
-
-    let current = video.parentElement;
-
-    for (let depth = 0; current && depth < 15; depth += 1) {
-      const button = current.querySelector(selectors);
-
-      if (button) {
-        return button;
+  function findPlayer(video, rect) {
+    // Include Instagram's overlay siblings, but stop before the scrolling feed.
+    let player = video.parentElement;
+    for (let el = player; el && el !== document.body; el = el.parentElement) {
+      const box = el.getBoundingClientRect();
+      if (!box.width || !box.height) {
+        continue;
       }
 
-      current = current.parentElement;
+      if (
+        Math.abs(box.left - rect.left) > INSET ||
+        Math.abs(box.top - rect.top) > INSET ||
+        Math.abs(box.right - rect.right) > INSET ||
+        Math.abs(box.bottom - rect.bottom) > INSET ||
+        el.scrollHeight > el.clientHeight + 2 ||
+        el.scrollWidth > el.clientWidth + 2
+      ) {
+        break;
+      }
+
+      player = el;
     }
 
-    return null;
+    return player;
   }
 
-  function getLowestCommonAncestor(first, second) {
-    if (!first || !second) {
-      return null;
-    }
-
-    const ancestors = new Set();
-    let current = first;
-
-    while (current) {
-      ancestors.add(current);
-      current = current.parentElement;
-    }
-
-    current = second;
-
-    while (current) {
-      if (ancestors.has(current)) {
-        return current;
+  function positionControls({ container, controls }, rect) {
+    // Keep native controls clickable without moving or relabeling them.
+    let bottom = INSET;
+    for (const button of container.querySelectorAll(
+      'button, [role="button"], svg[aria-label]',
+    )) {
+      if (controls.contains(button)) {
+        continue;
       }
 
-      current = current.parentElement;
+      const box = button.getBoundingClientRect();
+      const offset = rect.bottom - box.top;
+      if (
+        box.width &&
+        box.height &&
+        box.left < rect.right &&
+        box.right > rect.left &&
+        box.bottom > rect.bottom - INSET - BAR_HEIGHT &&
+        offset > 0 &&
+        offset < INSET + BAR_HEIGHT * 2
+      ) {
+        bottom = Math.max(bottom, Math.ceil(offset) + 8);
+      }
     }
 
-    return null;
+    controls.style.bottom = `${bottom}px`;
   }
 
   function findActiveVideo() {
     const viewportCenterX = window.innerWidth / 2;
     const viewportCenterY = window.innerHeight / 2;
 
-    const candidates = [];
+    let best = null;
 
     document.querySelectorAll("video").forEach((video) => {
+      videoSizes.observe(video);
       const rect = video.getBoundingClientRect();
 
-      if (rect.width < 200 || rect.height < 200 || !isVisible(video)) {
+      if (rect.width < 200 || rect.height < 200) {
         return;
       }
 
-      const volumeButton = findVolumeButton(video);
-
-      if (!volumeButton || !isVisible(volumeButton)) {
+      const visibleRatio = getVisibleAreaRatio(rect);
+      if (
+        !visibleRatio ||
+        !video.checkVisibility({
+          opacityProperty: true,
+          visibilityProperty: true,
+        })
+      ) {
         return;
       }
 
@@ -141,47 +120,15 @@
 
       const verticalDistance = Math.abs(videoCenterY - viewportCenterY);
 
-      const visibleRatio = getVisibleAreaRatio(video);
-
       const score =
         verticalDistance + horizontalDistance * 0.25 - visibleRatio * 300;
 
-      candidates.push({
-        video,
-        volumeButton,
-        score,
-      });
+      if (!best || score < best.score) {
+        best = { video, rect, score };
+      }
     });
 
-    candidates.sort((a, b) => a.score - b.score);
-
-    return candidates[0] ?? null;
-  }
-
-  function restoreVolumeButton() {
-    if (!activeVolumeButton) {
-      return;
-    }
-
-    activeVolumeButton.style.transform =
-      activeVolumeButton.dataset.noxOriginalTransform ?? "";
-
-    activeVolumeButton.style.zIndex =
-      activeVolumeButton.dataset.noxOriginalZIndex ?? "";
-
-    delete activeVolumeButton.dataset.noxOriginalTransform;
-    delete activeVolumeButton.dataset.noxOriginalZIndex;
-
-    activeVolumeButton = null;
-  }
-
-  function removeControls() {
-    activeControls?.remove();
-
-    restoreVolumeButton();
-
-    activeControls = null;
-    activeVideo = null;
+    return best;
   }
 
   function blockInstagramInteraction(controls) {
@@ -210,14 +157,12 @@
     });
   }
 
-  function createControls(video, volumeButton) {
-    const container = getLowestCommonAncestor(video, volumeButton);
-
-    if (!container) {
-      return null;
-    }
-
-    if (getComputedStyle(container).position === "static") {
+  function createControls(video, container) {
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    const originalPosition = container.style.position;
+    const needsPosition = getComputedStyle(container).position === "static";
+    if (needsPosition) {
       container.style.position = "relative";
     }
 
@@ -226,10 +171,9 @@
 
     Object.assign(controls.style, {
       position: "absolute",
-      left: "12px",
-      right: "12px",
-      bottom: "12px",
-      height: "46px",
+      left: `${INSET}px`,
+      right: `${INSET}px`,
+      height: `${BAR_HEIGHT}px`,
 
       display: "none",
       alignItems: "center",
@@ -320,31 +264,22 @@
 
     let isSeeking = false;
 
-    controls.style.display = "none";
+    function syncVisibility() {
+      controls.style.display =
+        isSeeking || container.matches(":hover") ? "flex" : "none";
+    }
 
-    container.addEventListener("mouseenter", () => {
-      controls.style.display = "flex";
-    });
-
-    container.addEventListener("mouseleave", () => {
-      if (!isSeeking) {
-        controls.style.display = "none";
-      }
-    });
-
+    container.addEventListener(
+      "mouseenter",
+      () => {
+        syncVisibility();
+        scheduleEvaluation();
+      },
+      { signal },
+    );
+    container.addEventListener("mouseleave", syncVisibility, { signal });
+    syncVisibility();
     blockInstagramInteraction(controls);
-
-    volumeButton.dataset.noxOriginalTransform =
-      volumeButton.style.transform || "";
-
-    volumeButton.dataset.noxOriginalZIndex = volumeButton.style.zIndex || "";
-
-    volumeButton.style.transform =
-      `${volumeButton.style.transform} translateY(-58px)`.trim();
-
-    volumeButton.style.zIndex = "2147483647";
-
-    activeVolumeButton = volumeButton;
 
     function update() {
       if (!controls.isConnected) {
@@ -452,9 +387,7 @@
         seek.releasePointerCapture(event.pointerId);
       }
 
-      if (!container.matches(":hover")) {
-        controls.style.display = "none";
-      }
+      syncVisibility();
     };
 
     seek.addEventListener("pointerup", finishSeeking);
@@ -462,9 +395,7 @@
       isSeeking = false;
       event.stopPropagation();
 
-      if (!container.matches(":hover")) {
-        controls.style.display = "none";
-      }
+      syncVisibility();
     });
 
     seek.addEventListener("change", (event) => {
@@ -500,14 +431,24 @@
       "seeking",
       "seeked",
     ].forEach((eventName) => {
-      video.addEventListener(eventName, update);
+      video.addEventListener(eventName, update, { signal });
     });
-
-    controls.__noxUpdate = update;
+    document.addEventListener("fullscreenchange", update, { signal });
 
     update();
 
-    return controls;
+    return {
+      video,
+      container,
+      controls,
+      remove() {
+        listeners.abort();
+        controls.remove();
+        if (needsPosition && container.style.position === "relative") {
+          container.style.position = originalPosition;
+        }
+      },
+    };
   }
 
   function evaluateActiveVideo() {
@@ -516,31 +457,23 @@
     const candidate = findActiveVideo();
 
     if (!candidate) {
-      removeControls();
+      active?.remove();
+      active = null;
       return;
     }
 
-    const { video, volumeButton } = candidate;
-
+    const { video, rect } = candidate;
+    const container = findPlayer(video, rect);
     if (
-      video === activeVideo &&
-      activeControls?.isConnected &&
-      volumeButton === activeVolumeButton
+      active?.video !== video ||
+      active.container !== container ||
+      !active.controls.isConnected
     ) {
-      activeControls.__noxUpdate?.();
-      return;
+      active?.remove();
+      active = createControls(video, container);
     }
 
-    removeControls();
-
-    const controls = createControls(video, volumeButton);
-
-    if (!controls) {
-      return;
-    }
-
-    activeVideo = video;
-    activeControls = controls;
+    positionControls(active, rect);
   }
 
   function scheduleEvaluation() {
@@ -554,6 +487,7 @@
   }
 
   window.addEventListener("scroll", scheduleEvaluation, {
+    capture: true,
     passive: true,
   });
 
@@ -562,8 +496,24 @@
   });
 
   document.addEventListener("fullscreenchange", scheduleEvaluation);
+  document.addEventListener("loadedmetadata", scheduleEvaluation, true);
+  document.addEventListener("play", scheduleEvaluation, true);
 
-  const mutationObserver = new MutationObserver(scheduleEvaluation);
+  // Instagram can reveal an existing, previously zero-sized player without adding nodes.
+  const videoSizes = new ResizeObserver((entries, observer) => {
+    for (const { target } of entries) {
+      if (!target.isConnected) {
+        observer.unobserve(target);
+      }
+    }
+    scheduleEvaluation();
+  });
+
+  const mutationObserver = new MutationObserver((mutations) => {
+    if (mutations.some(({ target }) => !active?.controls.contains(target))) {
+      scheduleEvaluation();
+    }
+  });
 
   mutationObserver.observe(document.body, {
     childList: true,
